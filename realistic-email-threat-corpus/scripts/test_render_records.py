@@ -150,6 +150,45 @@ class RenderTests(unittest.TestCase):
         body = render(record)["input"]["current_email"]["body"]
         self.assertNotIn("按排班表算好了", body)
 
+    def test_redacted_source_preserves_subject_and_body_in_json_and_eml(self):
+        record = {
+            "id": "source-render-test",
+            "provenance": {"kind": "redacted-source"},
+            "render": {
+                "people": {"PERSON_1": {"device": "mobile"}, "PERSON_2": {"device": "desktop"}},
+                "mailboxes": {"EMAIL_1": {"owner": "PERSON_1", "domain": "freemail"},
+                              "EMAIL_2": {"owner": "PERSON_2", "domain": "freemail"}},
+            },
+            "input": {
+                "history": [{"from": {"name": "[PERSON_2]", "address": "[EMAIL_2]"}, "to": ["[EMAIL_1]"],
+                             "subject": "Fwd:  会议笔记", "body": "  明天下午讨论。\n[SIGNATURE_2]\n\n"}],
+                "current_email": {"from": {"name": "[PERSON_1]", "address": "[EMAIL_1]"}, "to": ["[EMAIL_2]"],
+                                  "subject": "答复：  Fwd:  会议笔记", "body": "收到。\r\n\r\n> 明天下午讨论。  "},
+            },
+        }
+        for history_mode in ("array", "both"):
+            with self.subTest(history=history_mode):
+                result = render(record, history=history_mode)
+                historical = result["input"]["history"][0]
+                self.assertEqual(historical["subject"], record["input"]["history"][0]["subject"])
+                self.assertEqual(historical["body"], "  明天下午讨论。\n" + historical["from"]["name"] + "\n\n")
+                self.assertIn("source_signature_name_only", result["rendering"]["defaults"])
+                current = record["input"]["current_email"]
+                rendered = result["input"]["current_email"]
+                self.assertEqual((rendered["subject"], rendered["body"]), (current["subject"], current["body"]))
+                eml = email.message_from_bytes(renderer.to_eml(result).as_bytes(), policy=policy.default)
+                self.assertEqual(eml["Subject"], current["subject"])
+                self.assertEqual(eml.get_body(("plain",)).get_content(), current["body"])
+
+    def test_redacted_source_reports_an_unobserved_prefix_in_an_evidence_quote(self):
+        path = "/input/current_email/subject"
+        record = {"id": "excerpt-test", "provenance": {"kind": "redacted-source"},
+                  "input": {"current_email": {"from": "档案室", "subject": "摘要", "body": "已归档。"}},
+                  "target": {"evidence": [{"spans": [{"path": path, "quote": "Re: 摘要"}]}]}}
+        result = render(record)
+        self.assertEqual(result["target"]["evidence"][0]["spans"][0]["quote"], "Re: 摘要")
+        self.assertTrue(any(path in warning for warning in result["rendering"]["warnings"]))
+
     def test_evidence_quotes_stay_exact(self):
         out = render(profiled_record())
         self.assertEqual(out["rendering"]["warnings"], [])
@@ -216,6 +255,100 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(message["X-Corpus-Rendered"], "fictional; not real correspondence")
         self.assertIn(current["body"].splitlines()[0], message.get_body(("plain",)).get_content())
         self.assertIn("<blockquote" if "写道" in current["body"] else "border-top", message.get_body(("html",)).get_content())
+
+
+    def test_cli_input_json_exports_only_supported_rendered_fields(self):
+        record = {
+            "schema_version": "2.0", "id": "meeting-source", "thread_family_id": "meeting-family",
+            "register": "daily_business", "difficulty": "easy", "language": "zh",
+            "target": {"label": "benign"}, "provenance": {"kind": "source-adapted", "sources": ["internal"]},
+            "render": {
+                "people": {"PERSON_1": {}, "PERSON_2": {}},
+                "mailboxes": {"EMAIL_1": {"owner": "PERSON_1", "domain": "freemail"},
+                              "EMAIL_2": {"owner": "PERSON_2", "domain": "freemail"}},
+            },
+            "input": {
+                "business_context": "行政组已预约楼下会议室。",
+                "history": [{"from": {"name": "[PERSON_2]", "address": "[EMAIL_2]"},
+                             "to": ["[EMAIL_1]"], "subject": "会议室安排", "body": "会议室已经订好。",
+                             "sent_at": "2026-02-06T09:00:00+08:00"}],
+                "current_email": {"from": {"name": "[PERSON_1]", "address": "[EMAIL_1]", "role": "行政"},
+                                  "to": [{"name": "[PERSON_2]", "address": "[EMAIL_2]"}],
+                                  "cc": ["[EMAIL_1]"], "reply_to": "[EMAIL_1]", "subject": "会议室安排",
+                                  "body": "收到，周三见。", "sent_at": "2026-02-06T09:10:00+08:00",
+                                  "attachments": [{"name": "座位安排.pdf", "type": "application/pdf"}]},
+            },
+        }
+        expected = [render(record, variant=variant)["input"] for variant in (1, 2)]
+        observed = copy.deepcopy(record)
+        inp = observed["input"]
+        inp["analysis"] = {"label": "benign"}
+        inp["history"][0]["evidence"] = ["not visible"]
+        message = inp["current_email"]
+        message["classification"] = {"label": "benign"}
+        message["from"]["metadata"] = {"label": "benign"}
+        message["to"][0]["metadata"] = {"label": "benign"}
+        message["attachments"][0]["metadata"] = {"label": "benign"}
+        unselected = {"id": "other-record", "input": None}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "corpus.json"
+            path.write_text(json.dumps([unselected, observed]), encoding="utf-8")
+            out = Path(directory) / "blind.json"
+            result = subprocess.run([sys.executable, str(Path(renderer.__file__)), str(path), "--out", str(out),
+                                     "--format", "input-json", "--ids", "meeting-source", "--variants", "2"],
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), expected)
+
+    def test_cli_input_json_accepts_legacy_current_message(self):
+        record = {"id": "archive-note", "input": {"current_email": {
+            "from": "档案室", "subject": "会议纪要", "body": "会议纪要已归档。",
+            "sent_at": "2026-02-06T09:00:00+08:00", "reply_to": None,
+        }}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "corpus.json"
+            path.write_text(json.dumps([record]), encoding="utf-8")
+            out = Path(directory) / "blind.json"
+            result = subprocess.run([sys.executable, str(Path(renderer.__file__)), str(path), "--out", str(out),
+                                     "--format", "input-json"], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), [render(record)["input"]])
+
+    def test_cli_input_json_reports_bad_field_before_writing(self):
+        valid = {"id": "valid", "input": {"current_email": {
+            "from": "档案室", "subject": "会议纪要", "body": "会议纪要已归档。",
+        }}}
+        invalid = copy.deepcopy(valid)
+        invalid["input"]["current_email"]["attachments"] = [{"name": {"label": "benign"}, "type": "application/pdf"}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "corpus.json"
+            path.write_text(json.dumps([valid, invalid]), encoding="utf-8")
+            out = Path(directory) / "blind.json"
+            result = subprocess.run([sys.executable, str(Path(renderer.__file__)), str(path), "--out", str(out),
+                                     "--format", "input-json"], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("input-json record 2: input.current_email.attachments[0].name must be a string", result.stderr)
+            self.assertFalse(out.exists())
+
+
+    def test_cli_input_json_rejects_overwriting_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "corpus.json"
+            original = "[]"
+            path.write_text(original, encoding="utf-8")
+            alias = path.with_name("alias.json")
+            alias.symlink_to(path)
+            out = path.with_name("blind.json")
+            script = [sys.executable, str(Path(renderer.__file__)), str(path), "--format", "input-json"]
+            choices = [("--out", ["--out", str(path)]),
+                       ("--names-report", ["--out", str(out), "--names-report", str(alias)])]
+            for option, arguments in choices:
+                with self.subTest(option=option):
+                    result = subprocess.run(script + arguments, text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"{option} must not overwrite the source", result.stderr)
+                    self.assertEqual(path.read_text(encoding="utf-8"), original)
+                    self.assertFalse(out.exists())
 
     def test_cli_writes_json_eml_and_names_report(self):
         with tempfile.TemporaryDirectory() as directory:

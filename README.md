@@ -18,6 +18,21 @@
 
 正式语料使用 `malicious`（恶意）和 `benign`（正常）两种标签。证据不足的记录进入独立复核队列。
 
+## 邮件主题与通信主体
+
+项目的场景文档按金融、财务、购物、工作、教育、媒体、个人和公共服务组织题材。
+
+| 主题 | 场景示例 |
+| --- | --- |
+| 金融与财务 | 银行通知、付款变更、验收尾款、保险理赔 |
+| 电商与个人消费 | 订单、退换货、提货授权、抽奖中奖与领奖 |
+| 工作与协作 | 账号权限、会议与培训、招聘和薪资通知 |
+| 教育与媒体 | 校务通知、家校沟通、媒体订阅与内容分级 |
+| 公共服务 | 国补发放、退税申报、补件和进度通知 |
+| 成人内容与适龄性 | 成人内容、成人推广、适龄性判断、骚扰与私密影像举报 |
+
+通信主体示例包括银行与支付机构、保险机构、企业与云服务商、商家与平台、学校、公共服务机构、媒体和个人。成人内容与适龄性属于辅助检测主题，可独立于恶意或正常标签记录。题材口径见[选题规则](realistic-email-threat-corpus/references/topic-selection.md)、[场景说明](realistic-email-threat-corpus/references/scenario-playbook.md)和[分类与复核说明](realistic-email-threat-corpus/references/classification-quality.md)。
+
 ## 已发布的语料统计
 
 提交 `8460a74` 的语料快照共包含 **22,555 条**样本，分为训练集 19,067 条、测试集 1,687 条和验证集 1,801 条。其中恶意样本 12,652 条，正常样本 9,903 条。中文 22,316 条，英文 121 条，中英双语 118 条。来源类型包括 22,180 条 `source-adapted`（来源改编）、1 条 `redacted-source`（脱敏来源）和 374 条历史 `synthetic`（合成样本）。
@@ -46,6 +61,17 @@ VIGILYX-Training Data/
 ```
 
 下列命令均在项目根目录 `VIGILYX-Training Data` 中运行。
+
+## 下载完整语料
+
+`data/corpus.json` 通过 Git LFS 分发。安装 [Git LFS](https://git-lfs.com/) 后，克隆仓库并在项目根目录运行：
+
+```bash
+git lfs install --local
+git lfs pull
+```
+
+`git lfs pull` 会把完整训练集写到 `data/corpus.json`。测试集与验证集随普通 Git 克隆下载。
 
 ## 查看语料
 

@@ -6,10 +6,13 @@ Usage: python3 validate_records.py corpus.json [--strict] [--balanced]
        [--require-render] [--require-current-year] [--labels malicious,benign] [--extra-codes code_a,code_b]
 
 Records with schema_version="2.0" always receive v2 checks. --strict also
-rejects legacy records. Exit status 1 means errors; warnings remain review items.
+requires v2 and flags explicit authoring annotations in input for blind review.
+Strict validation requires at least 100 substantive units in the current message
+body: Chinese characters for zh, English words for en, and their sum for zh-en.
+Exit status 1 means errors; warnings remain review items.
 Sources and entity attribution are checked structurally, never verified online.
 --require-grounding requires v2 source-adapted/redacted-source records with
-retrieval metadata, material sources and exact fact-map/adaptation spans.
+material sources and exact fact-map/adaptation spans.
 Grounding metadata or source-adapted kind also triggers grounding checks.
 Body coverage is structural: one mapped quote is not full factual verification.
 V2 preserves literal URLs and domains; personal e-mail addresses remain masked.
@@ -21,8 +24,9 @@ mailbox relationships that render_records.py turns into realistic surface text.
 --require-render requires it plus sender/recipient mailboxes and sent_at values.
 --require-current-year checks newly composed mail from January 1 through the
 local run date. Originals retain their recorded dates.
-Sources with origin "user_supplied" (a supplied original email) need no URL, and
-retrieval may be omitted when every source in the record is user supplied.
+Sources with origin "user_supplied" (such as a supplied email or manual) need no URL.
+Sources read directly can omit retrieval. A search log, when present, must contain
+the actual queries and search date.
 provenance.detector_feedback marks a real false positive/negative; its label must
 be the reviewed truth, not the detector's verdict, which stays out of input.
 
@@ -32,6 +36,7 @@ contact links and digit runs; count each whitespace-normalized paragraph once.
 This heuristic cannot identify every boilerplate style or judge professionalism.
 Units: zh=CJK characters; en=English words; zh-en=CJK + 2*English words.
 Minimums: 350/220/350. Recommended maxima: 800/450/800; >2x warns.
+Short standalone Chinese daily-business messages are flagged for human review.
 """
 import argparse
 import hashlib
@@ -48,7 +53,7 @@ SOURCE_ROLES = {"material", "context", "entity", "policy"}
 MATERIAL_TYPES = {"email", "email_thread", "official_notice", "case_report", "business_document"}
 GROUNDING_TRANSFORMATIONS = {"anonymization", "faithful_paraphrase", "translation", "format_adaptation", "excerpt", "scenario_adaptation"}
 LANGS = {"zh", "en", "zh-en"}
-DOMAINS = {"finance", "accounting", "shopping", "workplace"}
+DOMAINS = {"finance", "accounting", "shopping", "workplace", "education", "media", "personal", "public_services"}
 DIFFICULTIES = {"easy", "medium", "hard"}
 HEADER_CODES = {"sender_domain_mismatch", "reply_to_mismatch", "display_name_mismatch"}
 FORBIDDEN_V2_CODES = HEADER_CODES | {"sender_consistent"}
@@ -59,7 +64,14 @@ KNOWN_CODES = HEADER_CODES | {
     "process_consistent", "expected_next_step", "verification_via_known_channel",
     "matches_prior_reference", "refund_route_change", "advance_fee_request",
     "transaction_mismatch", "unsupported_charge_claim", "excessive_data_request",
+    "direct_harassment_or_threat",
 }
+CHILD_MATERIAL_FLAG = "suspected_child_abuse_material"
+ORIGINAL_CHILD_REQUEST = "child_material_original_request"
+CONTENT_FLAGS = {"adult_sexual_content", "adult_promotion", "age_restricted_content", "sexual_harassment",
+                 "intimate_image_threat", "relationship_gossip", "workplace_gossip",
+                 "private_material_bait", "unsolicited_promotion", "suspected_child_sexual_exploitation", CHILD_MATERIAL_FLAG,
+                 "ai_investment_recommendation"}
 RESERVED_TLDS = {"example", "invalid", "test", "localhost"}
 RESERVED_SLDS = {"example.com", "example.net", "example.org"}
 FILE_EXTS = {
@@ -120,6 +132,17 @@ FOOTER_RE = re.compile(
 )
 CONTACT_LINE_RE = re.compile(r"^(?:电话|手机|传真|地址|邮箱|网址|Tel(?:ephone)?|Phone|Mobile|Fax|E-?mail|Website|Address)\s*[:：]", re.I)
 DETAILED_METRICS = {"zh": ("cjk", 350, 800), "en": ("english_words", 220, 450), "zh-en": ("weighted_units", 350, 800)}
+MIN_CURRENT_BODY_UNITS = 100
+INPUT_ANNOTATION_NAME = (
+    r"资料出处|素材来源|改编依据|事后结论|事后定性|训练标签|样本标签|标注理由"
+    r"|(?:training|dataset)[ _-]label|ground[ _-]truth(?:[ _-]label)?"
+    r"|annotation[ _-]rationale|retrospective[ _-]verdict|adaptation[ _-]source"
+)
+INPUT_ANNOTATION_KEY_RE = re.compile(INPUT_ANNOTATION_NAME, re.I)
+INPUT_ANNOTATION_LINE_RE = re.compile(
+    rf"^[ \t>]*(?:[-*][ \t]+)?(?P<marker>{INPUT_ANNOTATION_NAME})[ \t]*[:：]",
+    re.I | re.M,
+)
 CN_CONTEXT_FIELDS = ("business_region", "transaction_scope", "currencies", "cross_border_context", "currency_context")
 MONEY_NUMBER = r"[0-9]+(?:[,.][0-9]+)*"
 MONEY_GAP = r"[\s:()\[\]]*[+-]?"
@@ -232,6 +255,24 @@ def strings(obj):
     elif isinstance(obj, list):
         for value in obj:
             yield from strings(value)
+
+
+def check_input_annotations(value, rid, rep, path="/input"):
+    """Flag explicit authoring fields in recipient-visible text, including quoted mail."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child = path + "/" + escape_pointer(key)
+            if INPUT_ANNOTATION_KEY_RE.fullmatch(key):
+                rep.warn(rid, f"possible input annotation at {child}; review what was visible at receipt")
+            else:
+                check_input_annotations(item, rid, rep, child)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            check_input_annotations(item, rid, rep, f"{path}/{index}")
+    elif isinstance(value, str):
+        match = INPUT_ANNOTATION_LINE_RE.search(value)
+        if match:
+            rep.warn(rid, f"possible input annotation at {path} ({match['marker']}); review what was visible at receipt")
 
 
 def is_reserved(host):
@@ -379,7 +420,8 @@ def substantive_counts(body):
     lines = []
     for raw in own_body(body).splitlines():
         line = raw.strip()
-        if line == "--" or CLOSING_RE.fullmatch(line) or FOOTER_RE.match(line):
+        if (line == "--" or re.fullmatch(r"\[SIGNATURE_[0-9]+\]", line)
+                or CLOSING_RE.fullmatch(line) or FOOTER_RE.match(line)):
             break
         if re.fullmatch(r"\[PERSON_[0-9]+\]", line):
             if any(part.strip() for part in lines):
@@ -411,6 +453,19 @@ def substantive_counts(body):
         words += pwords
     return {"cjk": cjk, "english_words": words, "weighted_units": cjk + 2 * words,
             "duplicate_paragraphs": duplicates}
+
+
+def check_current_body_minimum(counts, language, rid, rep):
+    if language == "zh":
+        units, metric = counts["cjk"], "CJK characters"
+    elif language == "en":
+        units, metric = counts["english_words"], "English words"
+    elif language == "zh-en":
+        units, metric = counts["cjk"] + counts["english_words"], "CJK characters plus English words"
+    else:
+        return  # The record's language check reports missing or unsupported values.
+    if units < MIN_CURRENT_BODY_UNITS:
+        rep.error(rid, f"current_email.body has {units} substantive {metric}; minimum {MIN_CURRENT_BODY_UNITS}")
 
 
 def check_sender(rid, where, sender, rep, v2=False, address_only=False):
@@ -505,7 +560,7 @@ def resolve_pointer(record, path):
     return node
 
 
-def check_spans(record, evidence, rid, where, rep):
+def check_spans(record, evidence, rid, where, rep, *, original_quotes=None):
     spans = evidence.get("spans")
     if not isinstance(spans, list) or not spans:
         rep.error(rid, f"{where}.spans must be a non-empty list")
@@ -521,8 +576,82 @@ def check_spans(record, evidence, rid, where, rep):
                 raise ValueError("target must be a string")
             if span["quote"] not in value:
                 raise ValueError("quote is not an exact substring of the target")
+            if original_quotes is not None and not any(
+                span["quote"] in quote for quote in original_quotes.get(span["path"], ())
+            ):
+                raise ValueError("span needs a fact_map quote at the same path from a selected material "
+                                 "source documenting the original communication")
         except ValueError as exc:
             rep.error(rid, f"{loc}: {exc}")
+
+
+def check_content_flags(record, target, rid, rep, *, strict, original_quotes):
+    if "content_flags" not in target:
+        return
+    flags = target["content_flags"]
+    if not isinstance(flags, list):
+        rep.error(rid, "target.content_flags must be an array when present")
+        return
+    seen = set()
+    for i, flag in enumerate(flags):
+        where = f"target.content_flags[{i}]"
+        if not isinstance(flag, dict):
+            rep.error(rid, f"{where} must contain a code and spans")
+            continue
+        code = flag.get("code")
+        if not isinstance(code, str) or code not in CONTENT_FLAGS:
+            rep.error(rid, f"{where}.code must be one of {sorted(CONTENT_FLAGS)}")
+        elif code in seen:
+            rep.error(rid, f"{where} repeats content flag {code}")
+        else:
+            seen.add(code)
+        needs_original = strict and record.get("scenario_type") == ORIGINAL_CHILD_REQUEST and code == CHILD_MATERIAL_FLAG
+        check_spans(record, flag, rid, where, rep, original_quotes=original_quotes if needs_original else None)
+        if strict and code == "adult_sexual_content":
+            spans = flag.get("spans")
+            if isinstance(spans, list) and spans and not any(
+                isinstance(span, dict) and span.get("path") == "/input/current_email/body"
+                for span in spans
+            ):
+                rep.error(rid, f"{where} requires direct evidence from /input/current_email/body")
+
+
+def check_original_child_request(inp, messages, target, rid, rep, original_quotes):
+    """Structural eligibility only. Reviewers verify who requested which action."""
+    body_path = "/input/current_email/body"
+    facts = original_quotes.get(body_path, ())
+    if not facts:
+        rep.error(rid, f"{ORIGINAL_CHILD_REQUEST} needs a redacted-source email/email_thread "
+                       "with a selected material fact_map for the current body")
+
+    def mapped_body_span(items):
+        if not isinstance(items, list):
+            return False
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("spans"), list):
+                continue
+            for span in item["spans"]:
+                if isinstance(span, dict) and span.get("path") == body_path and nonempty(span.get("quote")):
+                    if any(span["quote"] in source_quote for source_quote in facts):
+                        return True
+        return False
+
+    flags = target.get("content_flags")
+    topic = []
+    if isinstance(flags, list):
+        topic = [flag for flag in flags if isinstance(flag, dict) and flag.get("code") == CHILD_MATERIAL_FLAG]
+    if not mapped_body_span(topic):
+        rep.error(rid, f"{ORIGINAL_CHILD_REQUEST} needs {CHILD_MATERIAL_FLAG} with mapped current-body evidence")
+    if not mapped_body_span(target.get("evidence")):
+        rep.error(rid, f"{ORIGINAL_CHILD_REQUEST} needs mapped current-body evidence for the sender's request")
+    if any(isinstance(message, dict) and message.get("attachments") for message in messages):
+        rep.error(rid, f"{ORIGINAL_CHILD_REQUEST} requires excerpts without attachments")
+    for value in strings(inp):
+        if URL_TEXT_RE.search(value) or DOMAIN_RE.search(value) or re.search(
+            r"(?:[a-z][a-z0-9+.-]*://|(?:data|magnet|javascript):|</?[a-z][a-z0-9:-]*(?:\s[^<>]*)?\s*/?>)", value, re.I
+        ):
+            rep.error(rid, f"{ORIGINAL_CHILD_REQUEST} input must contain only neutral, target-free plain text")
+            break
 
 
 def check_provenance(prov, rid, rep):
@@ -541,7 +670,7 @@ def check_provenance(prov, rid, rep):
             origin = source.get("origin", "web")
             if not isinstance(origin, str) or origin not in SOURCE_ORIGINS:
                 rep.error(rid, f"{where}.origin must be one of {sorted(SOURCE_ORIGINS)} when present")
-            # A supplied original email has no public address; it is still cited by ID.
+            # Supplied mail or documents can be referenced without a public address.
             required = ("id", "title", "publisher", "accessed_at", "supports") + (() if origin == "user_supplied" else ("url",))
             for key in required:
                 if not nonempty(source.get(key)):
@@ -716,11 +845,11 @@ def check_cn_context(record, rid, rep, require=False):
 
 
 def check_grounding(record, prov, rid, rep, require=False, as_of=None):
-    """Validate declared provenance links, not source truth or complete support."""
+    """Validate declared links and return original-message facts for the opt-in evaluation subset."""
     kind = prov.get("kind")
     active = require or "grounding" in prov or kind == "source-adapted"
     if not active:
-        return
+        return {}
     if require and record.get("schema_version") != "2.0":
         rep.error(rid, "--require-grounding requires schema_version '2.0'")
     if not isinstance(kind, str) or kind not in {"source-adapted", "redacted-source"}:
@@ -746,7 +875,7 @@ def check_grounding(record, prov, rid, rep, require=False, as_of=None):
     grounding = prov.get("grounding")
     if not isinstance(grounding, dict):
         rep.error(rid, "provenance.grounding must be an object for grounded records")
-        return
+        return {}
     if not nonempty(grounding.get("theme")):
         rep.error(rid, "provenance.grounding.theme must be a non-empty string")
     if kind == "source-adapted" and not nonempty(grounding.get("adaptation_scope")):
@@ -774,24 +903,21 @@ def check_grounding(record, prov, rid, rep, require=False, as_of=None):
             material_source_ids = {ref for ref in refs if "material" in source_roles[ref]}
             if not material_source_ids:
                 rep.error(rid, "source_material must reference at least one material-role source; entity/context/policy-only pages do not qualify")
-    retrieval = grounding.get("retrieval")
-    supplied_only = (isinstance(sources, list) and bool(sources)
-                     and all(isinstance(source, dict) and source.get("origin") == "user_supplied" for source in sources))
-    if retrieval is None and supplied_only:
-        pass  # Nothing was searched; a fabricated query log would be worse than none.
-    elif not isinstance(retrieval, dict):
-        rep.error(rid, "provenance.grounding.retrieval must be an object")
-    else:
-        queries = retrieval.get("queries")
-        if not isinstance(queries, list) or not queries or any(not nonempty(query) for query in queries):
-            rep.error(rid, "provenance.grounding.retrieval.queries must be a non-empty list of non-empty strings")
-        searched_at = retrieval.get("searched_at")
-        try:
-            if not isinstance(searched_at, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", searched_at):
-                raise ValueError
-            date.fromisoformat(searched_at)
-        except ValueError:
-            rep.error(rid, "provenance.grounding.retrieval.searched_at must be an ISO calendar date (YYYY-MM-DD)")
+    if "retrieval" in grounding:
+        retrieval = grounding["retrieval"]
+        if not isinstance(retrieval, dict):
+            rep.error(rid, "provenance.grounding.retrieval must be an object")
+        else:
+            queries = retrieval.get("queries")
+            if not isinstance(queries, list) or not queries or any(not nonempty(query) for query in queries):
+                rep.error(rid, "provenance.grounding.retrieval.queries must be a non-empty list of non-empty strings")
+            searched_at = retrieval.get("searched_at")
+            try:
+                if not isinstance(searched_at, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", searched_at):
+                    raise ValueError
+                date.fromisoformat(searched_at)
+            except ValueError:
+                rep.error(rid, "provenance.grounding.retrieval.searched_at must be an ISO calendar date (YYYY-MM-DD)")
     transformations = grounding.get("transformations")
     if (not isinstance(transformations, list) or not transformations
             or any(not isinstance(item, str) or item not in GROUNDING_TRANSFORMATIONS for item in transformations)):
@@ -801,6 +927,9 @@ def check_grounding(record, prov, rid, rep, require=False, as_of=None):
     scenario_adaptation = isinstance(transformations, list) and "scenario_adaptation" in transformations
     fully_adapted = kind == "source-adapted" and scenario_adaptation
     fact_map = grounding.get("fact_map")
+    original_quotes = defaultdict(list)
+    original_email = (record.get("scenario_type") == ORIGINAL_CHILD_REQUEST and kind == "redacted-source"
+                      and isinstance(material, dict) and material.get("type") in ("email", "email_thread"))
     covered = set()
     material_covered = set()
     if not isinstance(fact_map, list):
@@ -835,6 +964,8 @@ def check_grounding(record, prov, rid, rep, require=False, as_of=None):
                 covered.add(fact["input_path"])
                 if fact["source_id"] in material_source_ids:
                     material_covered.add(fact["input_path"])
+                    if original_email:
+                        original_quotes[fact["input_path"]].append(fact["input_quote"])
     adaptations = grounding.get("adaptations")
     if "adaptations" in grounding or scenario_adaptation:
         if not isinstance(adaptations, list) or not adaptations:
@@ -889,6 +1020,7 @@ def check_grounding(record, prov, rid, rep, require=False, as_of=None):
         rep.error(rid, f"grounding lacks a valid fact_map or adaptation supporting mapping for {path}")
     for path in sorted((body_paths & covered) - material_covered):
         rep.error(rid, f"grounding requires a body mapping to a material-role source listed in source_material.source_ids for {path}")
+    return original_quotes
 
 
 def input_token_uses(inp):
@@ -1132,7 +1264,7 @@ def check_record(rec, idx, labels, codes, rep, seen, strict=False, require_detai
     if not isinstance(kind, str) or kind not in allowed_kinds:
         rep.error(rid, f"provenance.kind must be one of {sorted(allowed_kinds)}")
     allowed_identifiers = check_provenance(prov, rid, rep) if v2 else []
-    check_grounding(rec, prov, rid, rep, require=require_grounding, as_of=as_of)
+    original_quotes = check_grounding(rec, prov, rid, rep, require=require_grounding, as_of=as_of)
     check_render(rec, prov, rid, rep, require=require_render)
     check_feedback(rec, prov, rid, rep)
     lang = rec.get("language")
@@ -1143,6 +1275,8 @@ def check_record(rec, idx, labels, codes, rep, seen, strict=False, require_detai
         if not isinstance(difficulty, str) or difficulty not in DIFFICULTIES:
             rep.error(rid, f"difficulty must be one of {sorted(DIFFICULTIES)}")
     inp = rec.get("input") if isinstance(rec.get("input"), dict) else {}
+    if strict:
+        check_input_annotations(inp, rid, rep)
     if "business_context" in inp and not isinstance(inp["business_context"], str):
         rep.error(rid, "input.business_context must be a string")
     cur, texts = check_message(inp.get("current_email"), rid, "input.current_email", rep, v2, current=True,
@@ -1156,6 +1290,9 @@ def check_record(rec, idx, labels, codes, rep, seen, strict=False, require_detai
                                          require_sent_at=require_render, as_of=as_of)
         texts += history_texts
     tgt = rec.get("target") if isinstance(rec.get("target"), dict) else {}
+    check_content_flags(rec, tgt, rid, rep, strict=strict, original_quotes=original_quotes)
+    if strict and rec.get("scenario_type") == ORIGINAL_CHILD_REQUEST:
+        check_original_child_request(inp, [cur, *hist], tgt, rid, rep, original_quotes)
     label = tgt.get("label")
     if not isinstance(label, str) or label not in labels:
         rep.error(rid, f"target.label must be one of {sorted(labels)}")
@@ -1224,8 +1361,11 @@ def check_record(rec, idx, labels, codes, rep, seen, strict=False, require_detai
     if v2:
         if any(SYNTHETIC_ACCOUNT_RE.search(text) for text in strings([inp, tgt, rec.get("scenario"), rec.get("notes"), prov.get("identifiers")])):
             rep.error(rid, "v2 must not invent or mask bank accounts with [ACCOUNT_n] or SYN-ACCT; use a declared sourced value or omit it")
-    body = own_body(text_value(cur.get("body")))
-    substantive = substantive_counts(text_value(cur.get("body")))
+    current_body = text_value(cur.get("body"))
+    body = own_body(current_body)
+    substantive = substantive_counts(current_body)
+    if strict:
+        check_current_body_minimum(substantive, lang, rid, rep)
     metric, minimum, recommended_max = DETAILED_METRICS.get(text_value(lang), ("weighted_units", 350, 800))
     score = substantive[metric]
     if profile == "detailed":
@@ -1235,13 +1375,15 @@ def check_record(rec, idx, labels, codes, rep, seen, strict=False, require_detai
             rep.warn(rid, f"detailed current_email.body has {score} {metric}; exceeds twice recommended maximum {recommended_max}")
         if substantive["duplicate_paragraphs"]:
             rep.warn(rid, f"current_email.body repeats {substantive['duplicate_paragraphs']} nontrivial paragraph(s); duplicates did not count toward length")
-    sender_domain, sender_device = "", ""
+    sender_domain, sender_device, sender_owner = "", "", ""
     render = rec.get("render")
     if isinstance(render, dict) and isinstance(render.get("mailboxes"), dict) and isinstance(cur.get("from"), dict):
         box = render["mailboxes"].get(text_value(cur["from"].get("address")).strip("[]"))
-        sender_domain = text_value(box.get("domain")) if isinstance(box, dict) else ""
+        if isinstance(box, dict):
+            sender_domain = text_value(box.get("domain"))
+            sender_owner = text_value(box.get("owner"))
         people = render.get("people") if isinstance(render.get("people"), dict) else {}
-        person = people.get(box.get("owner")) if isinstance(box, dict) and isinstance(box.get("owner"), str) else None
+        person = people.get(sender_owner)
         if sender_domain:
             sender_device = text_value(person.get("device")) or "desktop" if isinstance(person, dict) else "none"
     return {
@@ -1421,7 +1563,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("path")
     parser.add_argument("--labels", default="malicious,benign")
-    parser.add_argument("--strict", action="store_true", help="require schema_version 2.0 for every record")
+    parser.add_argument("--strict", action="store_true",
+                        help="require schema_version 2.0 and a 100-unit current body, and flag possible input annotations for blind review")
     parser.add_argument("--require-detailed", action="store_true", help="require detailed content_profile and substantive current-body minima")
     parser.add_argument("--require-cn-context", action="store_true", help="require mainland-China transaction and currency metadata")
     parser.add_argument("--require-grounding", action="store_true", help="require v2 source-adapted/redacted-source records with material-source mappings; does not verify source truth")

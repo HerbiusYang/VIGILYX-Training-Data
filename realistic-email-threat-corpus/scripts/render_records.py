@@ -2,13 +2,14 @@
 """Render canonical corpus records into realistic, human-looking emails.
 
 Usage: python3 render_records.py corpus.json --out rendered.json
-       [--format json|eml] [--seed N] [--variants K] [--name-pool all|train|heldout]
+       [--format json|input-json|eml] [--seed N] [--variants K] [--name-pool all|train|heldout]
        [--history both|array] [--ids ID1,ID2] [--names-report names.json] [--no-marker]
 
 Canonical records keep tokens such as [PERSON_1], [ORG_1] and [EMAIL_1]. This
 script replaces them with fictional people, organizations and mailboxes, adds
 dates, recipients, quoted reply chains, signatures and device footers, and can
-write MIME .eml files. Undated threads use the local run date as their upper
+write MIME .eml files. Redacted-source records retain the captured subject and
+body after token replacement. Undated threads use the local run date as their upper
 bound. Persona choices depend only on --seed, thread_family_id (or id), the
 variant number and the token name. target is never read while they
 are chosen, so names cannot encode the label, and pair members and variants of
@@ -18,6 +19,12 @@ Rendered names, companies, domains and mailboxes are fictional but can coincide
 with real ones. Review --names-report before publishing rendered output, and
 inject .eml files only into an isolated test mail system. Records without a
 render object use neutral defaults listed in each output's rendering.defaults.
+
+Use --format input-json for blind review. It exports an array containing only
+rendered current_email, optional history and optional business_context. It keeps
+the input file's record order within each variant and does not remove verdicts
+embedded in visible text. Check the text and mix the cases before sharing only
+the output file with the reviewer.
 Standard library only; nothing is fetched or sent.
 """
 import argparse
@@ -202,6 +209,8 @@ class Context:
     def __init__(self, renderer, record):
         self.r = renderer
         self.family = str(record.get("thread_family_id") or record.get("id") or "")
+        provenance = record.get("provenance")
+        self.preserve_source_text = isinstance(provenance, dict) and provenance.get("kind") == "redacted-source"
         profile = record.get("render")
         self.profile = copy.deepcopy(profile) if isinstance(profile, dict) else {}
         self.legacy = not isinstance(profile, dict)
@@ -457,8 +466,10 @@ class Context:
         return f"{AREA_CODES.get(city, '0571')}-{rng.randint(5, 8)}{rng.randint(1000000, 9999999)}"
 
     def signature(self, person):
-        if person["device"] == "mobile":
-            # A custom phone signature replaces the device footer; keep the default footer and sign by name.
+        if self.preserve_source_text:
+            # A single redaction token cannot establish the contents of an original signature block.
+            self.defaults.add("source_signature_name_only")
+        if self.preserve_source_text or person["device"] == "mobile":
             return f"{person['given_py'].capitalize()} {person['sur_py'].capitalize()}" if self.lang == "en" else person["name"]
         org = self.org(person["org"]) if person["org"] else None
         org_name = org["name"] if org else ""
@@ -657,19 +668,27 @@ class Renderer:
             recipients.append(self.default_recipient(ctx, message, box))
         cc = [self.party(ctx, value)[:2] for value in message.get("cc") or []]
         subject_raw = message.get("subject") if isinstance(message.get("subject"), str) else ""
-        subject_text = ctx.text(subject_raw)
-        prefix = PREFIX_RE.match(subject_text)
-        base = subject_text[prefix.end():] if prefix else subject_text
-        is_forward = bool(prefix and FORWARD_RE.match(subject_text))
-        is_reply = (bool(prefix) and not is_forward) or (previous is not None and base.strip() == previous["base"].strip())
-        subject = ((FORWARD_PREFIX if is_forward else REPLY_PREFIX)[client] + base) if (is_reply or is_forward) else base
+        subject = ctx.text(subject_raw)
         authored = ctx.text(message["body"]) if isinstance(message.get("body"), str) else ""
-        person = box["person"] if box else None
-        if person and person["device"] == "mobile":
-            authored = authored.rstrip() + "\n\n" + self.device_footer(ctx, client)
-        quote = previous if previous is not None and (is_reply or is_forward) and self.history == "both" else None
+        base = subject
+        quote = None
+        is_reply = False
+        if not ctx.preserve_source_text:
+            prefix = PREFIX_RE.match(subject)
+            base = subject[prefix.end():] if prefix else subject
+            is_forward = bool(prefix and FORWARD_RE.match(subject))
+            same_subject = previous is not None and base.strip() == previous["base"].strip()
+            is_reply = (bool(prefix) and not is_forward) or same_subject
+            if is_forward or is_reply:
+                subject = (FORWARD_PREFIX if is_forward else REPLY_PREFIX)[client] + base
+                if self.history == "both":
+                    quote = previous
+            person = box["person"] if box else None
+            if person and person["device"] == "mobile":
+                authored = authored.rstrip() + "\n\n" + self.device_footer(ctx, client)
         view = {"display": display, "address": address, "to": recipients, "cc": cc, "when": when, "subject": subject,
                 "base": base, "authored": authored, "quote": quote, "client": client, "reply": is_reply,
+                "preserve_source_text": ctx.preserve_source_text,
                 "attachments": message.get("attachments") or []}
         view["text"] = authored if quote is None else authored.rstrip() + "\n\n" + quote_text(client, quote, ctx.lang)
         out = {key: render_strings(ctx, copy.deepcopy(value)) for key, value in message.items() if key not in ("from", "to", "cc")}
@@ -708,8 +727,10 @@ class Renderer:
         problems = []
         targets = []
         target = result.get("target")
-        if isinstance(target, dict) and isinstance(target.get("evidence"), list):
-            for item in target["evidence"]:
+        for key in ("evidence", "content_flags"):
+            if not isinstance(target, dict) or not isinstance(target.get(key), list):
+                continue
+            for item in target[key]:
                 if isinstance(item, dict) and isinstance(item.get("spans"), list):
                     targets.extend((span, "path", "quote") for span in item["spans"] if isinstance(span, dict))
         grounding = (result.get("provenance") or {}).get("grounding") if isinstance(result.get("provenance"), dict) else None
@@ -724,7 +745,7 @@ class Renderer:
                 continue
             rendered = ctx.text(quote)
             value = resolve(result, entry.get(path_key))
-            if isinstance(value, str) and rendered not in value:
+            if not ctx.preserve_source_text and isinstance(value, str) and rendered not in value:
                 prefix = PREFIX_RE.match(rendered)
                 if prefix and rendered[prefix.end():] in value:
                     rendered = rendered[prefix.end():]
@@ -915,7 +936,12 @@ def to_eml(rendered, marker=True):
         msg["References"] = " ".join(refs)
     if marker:
         msg["X-Corpus-Rendered"] = "fictional; not real correspondence"
-    msg.set_content(view["text"])
+    if view.get("preserve_source_text"):
+        # The str handler normalizes line endings and appends a newline even to a single-word excerpt.
+        msg.set_content(view["text"].encode("utf-8"), maintype="text", subtype="plain",
+                        cte="base64", params={"charset": "utf-8"})
+    else:
+        msg.set_content(view["text"])
     msg.add_alternative(f'<html><body style="font-family:sans-serif;font-size:14px">{html_of(view, rendered.get("language"))}</body></html>', subtype="html")
     for attachment in view["attachments"]:
         if isinstance(attachment, dict) and isinstance(attachment.get("name"), str):
@@ -926,11 +952,75 @@ def to_eml(rendered, marker=True):
     return msg
 
 
+def project_string_fields(value, fields, where):
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be an object")
+    projected = {}
+    for field in fields:
+        if field in value:
+            if not isinstance(value[field], str):
+                raise ValueError(f"{where}.{field} must be a string")
+            projected[field] = value[field]
+    return projected
+
+
+def project_party(value, where):
+    if isinstance(value, str):
+        return value
+    return project_string_fields(value, ("name", "address", "role"), where)
+
+
+def project_list(value, project_item, where):
+    if not isinstance(value, list):
+        raise ValueError(f"{where} must be a list")
+    return [project_item(item, f"{where}[{index}]") for index, item in enumerate(value)]
+
+
+def project_attachment(value, where):
+    return project_string_fields(value, ("name", "type"), where)
+
+
+def project_message(message, where):
+    projected = project_string_fields(message, ("subject", "body", "sent_at"), where)
+    if "from" in message:
+        projected["from"] = project_party(message["from"], f"{where}.from")
+    if "reply_to" in message:
+        reply_to = message["reply_to"]
+        projected["reply_to"] = None if reply_to is None else project_party(reply_to, f"{where}.reply_to")
+    for field, project_item in (("to", project_party), ("cc", project_party), ("attachments", project_attachment)):
+        if field in message:
+            projected[field] = project_list(message[field], project_item, f"{where}.{field}")
+    return projected
+
+
+def blind_review_record(record):
+    """Only pass supported classifier fields and rendering settings to the renderer."""
+    if not isinstance(record, dict):
+        raise ValueError("the record must be an object")
+    inp = record.get("input")
+    projected = project_string_fields(inp, ("business_context",), "input")
+    projected["current_email"] = project_message(inp.get("current_email"), "input.current_email")
+    if "history" in inp:
+        projected["history"] = project_list(inp["history"], project_message, "input.history")
+    result = {key: record[key] for key in ("id", "thread_family_id", "language", "render") if key in record}
+    provenance = record.get("provenance")
+    if isinstance(provenance, dict):
+        result["provenance"] = {"kind": provenance.get("kind")}
+    result["input"] = projected
+    return result
+
+
+def same_path(first, second):
+    return first.resolve() == second.resolve() or (
+        first.exists() and second.exists() and first.samefile(second)
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("path")
-    parser.add_argument("--out", required=True, help="output JSON file (json format) or directory (eml format)")
-    parser.add_argument("--format", choices=["json", "eml"], default="json")
+    parser.add_argument("--out", required=True, help="output JSON file (json or input-json) or directory (eml)")
+    parser.add_argument("--format", choices=["json", "input-json", "eml"], default="json")
     parser.add_argument("--seed", type=int, default=0, help="global seed; change it to draw a different set of personas")
     parser.add_argument("--variants", type=int, default=1, help="render each record K times with different personas")
     parser.add_argument("--name-pool", choices=["all", "train", "heldout"], default="all",
@@ -944,6 +1034,18 @@ def main():
     as_of = date.today()
     if args.variants < 1:
         parser.error("--variants must be at least 1")
+    input_only = args.format == "input-json"
+    if input_only:
+        source = Path(args.path)
+        out = Path(args.out)
+        if same_path(out, source):
+            parser.error("--out must not overwrite the source for input-json")
+        if args.names_report:
+            names_report = Path(args.names_report)
+            if same_path(names_report, source):
+                parser.error("--names-report must not overwrite the source for input-json")
+            if same_path(names_report, out):
+                parser.error("--names-report and --out must name different files for input-json")
     with open(args.path, encoding="utf-8-sig") as handle:
         records = json.load(handle)
     if not isinstance(records, list):
@@ -951,6 +1053,14 @@ def main():
     wanted = {value.strip() for value in args.ids.split(",") if value.strip()}
     if wanted:
         records = [record for record in records if isinstance(record, dict) and record.get("id") in wanted]
+    if input_only:
+        projected_records = []
+        for index, record in enumerate(records, 1):
+            try:
+                projected_records.append(blind_review_record(record))
+            except ValueError as exc:
+                parser.error(f"input-json record {index}: {exc}")
+        records = projected_records
     outputs, names = [], {"people": set(), "organizations": set(), "domains": set(), "mailboxes": set()}
     for variant in range(1, args.variants + 1):
         renderer = Renderer(args.seed, variant, args.name_pool, args.history, not args.no_marker, as_of=as_of)
@@ -966,10 +1076,11 @@ def main():
         for key in names:
             names[key] |= renderer.names[key]
     out = Path(args.out)
-    if args.format == "json":
+    if args.format in ("json", "input-json"):
+        data = ([record["input"] for record in outputs] if input_only
+                else [{key: value for key, value in record.items() if key != "_eml"} for record in outputs])
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps([{k: v for k, v in r.items() if k != "_eml"} for r in outputs],
-                                  ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        out.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     else:
         out.mkdir(parents=True, exist_ok=True)
         manifest = []

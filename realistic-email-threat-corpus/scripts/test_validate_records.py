@@ -13,6 +13,18 @@ import validate_records as validator
 
 LABELS = {"malicious", "benign"}
 
+# A neutral passage from the fictional archive team's handover. The same passage
+# appears on both sides of the paired fixture, outside its evidence quotes.
+ARCHIVE_HANDOVER = (
+    "We finished checking the records from the returns desk this morning. The index now includes "
+    "the original order reference, the date when the item reached the warehouse, and the name of "
+    "the team responsible for each open case. The first sheet lists completed inspections. The second "
+    "sheet lists cases where the warehouse is still comparing the delivery note with the item it received. "
+    "Please keep those entries on the second sheet until the inspection result appears in the register. "
+    "For the weekly handover, use the copy in the shared archive so the next shift can see which entries "
+    "have already been checked and which are awaiting a response."
+)
+
 
 def fixture():
     """Self-contained structural fixture; citations are not claimed as researched."""
@@ -53,6 +65,8 @@ def fixture():
                        "evidence": [{"code": "process_consistent", "detail": "Refund handling agrees with the prior message.",
                                      "spans": [{"path": "/input/current_email/body", "quote": "without any processing fee"},
                                                {"path": "/input/history/0/body", "quote": "original payment method"}]}]}
+    for record in (left, right):
+        record["input"]["current_email"]["body"] += "\n\n" + ARCHIVE_HANDOVER
     return [left, right]
 
 
@@ -161,6 +175,13 @@ def scenario_adapted_fixture():
 
 
 class ValidationTests(unittest.TestCase):
+    def test_mainstream_education_media_personal_and_public_service_domains(self):
+        record = grounded_fixture()
+        for domain in ("education", "media", "personal", "public_services"):
+            with self.subTest(domain=domain):
+                record["domain"] = domain
+                self.assertEqual(check([record]).errors, [])
+
     def test_current_year_checks_each_local_send_date(self):
         batch_date = date(2032, 1, 2)
         record = grounded_fixture()
@@ -264,7 +285,8 @@ class ValidationTests(unittest.TestCase):
         grounding["fact_map"] = []
         grounding["adaptations"][0].update(input_quote=body, change="Express the reported request as a short email.",
                                            reason="Retain the request to disclose a verification code.")
-        report = check([record], strict=True, require_grounding=True, require_cn_context=True)
+        # Grounding accepts this limited excerpt. Publication independently enforces the body minimum.
+        report = check([record], require_grounding=True, require_cn_context=True)
         self.assertEqual(report.errors, [])
         grounding["adaptations"][0]["basis_source_ids"] = ["unknown"]
         report = check([record], strict=True, require_grounding=True, require_cn_context=True)
@@ -516,6 +538,51 @@ class ValidationTests(unittest.TestCase):
                 self.assertGreaterEqual(validator.substantive_counts(body)[metric], minimum)
                 self.assertEqual(check([detailed_record(language, body)], require_detailed=True).errors, [])
 
+    def test_strict_current_body_minimum_in_three_languages(self):
+        for length in (99, 100):
+            for language, body in (
+                ("zh", "字" * length),
+                ("en", "word " * length),
+                ("zh-en", "字" * 50 + " word" * (length - 50)),
+            ):
+                with self.subTest(language=language, length=length):
+                    record = fixture()[0]
+                    record["language"] = language
+                    record["input"]["current_email"]["body"] = body
+                    report = check([record], strict=True)
+                    errors = [e for e in report.errors if "minimum 100" in e]
+                    self.assertEqual(len(errors), int(length < 100), report.errors)
+                    if errors:
+                        self.assertIn(record["id"], errors[0])
+                        self.assertIn("99 substantive", errors[0])
+
+    def test_strict_current_body_minimum_applies_across_profiles_and_inputs(self):
+        for kind in ("source-adapted", "redacted-source", "synthetic"):
+            for label in LABELS:
+                with self.subTest(kind=kind, label=label):
+                    record = grounded_fixture()
+                    record["provenance"]["kind"] = kind
+                    record["language"] = "zh"
+                    record["target"]["label"] = label
+                    record["content_profile"] = "concise"
+                    record["register"] = "formal_notice"
+                    record["render"] = render_fixture()["render"]
+                    record["render"]["mailboxes"]["EMAIL_1"]["owner"] = "ORG_1"
+                    record["render"]["style"] = {"length": "短邮件"}
+                    email = record["input"]["current_email"]
+                    email["subject"] = ZH_DETAIL
+                    email["body"] = ("大家好，\n事项已归档。\n\n[SIGNATURE_1]\n客户服务部\n"
+                                     "发自我的手机\n> " + ZH_DETAIL)
+                    record["input"]["business_context"] = ZH_DETAIL
+                    record["input"]["history"][0]["body"] = ZH_DETAIL
+                    self.assertTrue(any("5 substantive CJK characters; minimum 100" in e
+                                        for e in check([record], strict=True).errors))
+                    self.assertFalse(any("minimum 100" in e for e in check([record]).errors))
+        record = detailed_record("zh", "字" * 100)
+        errors = check([record], strict=True).errors
+        self.assertTrue(any("minimum 350" in e for e in errors))
+        self.assertFalse(any("minimum 100" in e for e in errors))
+
     def test_long_history_and_context_do_not_rescue_short_current_body(self):
         record = detailed_record("en", "Please review the agreed statement.")
         record["input"]["history"][0]["body"] = EN_DETAIL
@@ -579,6 +646,45 @@ class ValidationTests(unittest.TestCase):
         report = check(fixture(), strict=True)
         self.assertEqual(report.errors, [])
         self.assertEqual(report.warnings, [])
+
+    def test_strict_input_annotation_warnings_identify_visible_paths(self):
+        record = fixture()[0]
+        for field in ("pair_id", "pair_type", "changed_paths"):
+            record.pop(field)
+        inp = record["input"]
+        inp["current_email"]["subject"] = "资料出处：测试摘录"
+        inp["current_email"]["body"] += "\n> Training label: test value"
+        inp["history"][0]["body"] += "\n  - 事后结论：测试摘录"
+        inp["history"][0]["attachments"] = [{"name": "样本标签：记录.txt", "type": "text/plain"}]
+        inp["business_context"] += "\nGround-truth label: test value"
+        inp["field/with~escapes"] = [{"annotation_rationale": "Test value."}]
+        expected = {
+            "/input/current_email/subject", "/input/current_email/body",
+            "/input/history/0/body", "/input/history/0/attachments/0/name",
+            "/input/business_context", "/input/field~1with~0escapes/0/annotation_rationale",
+        }
+        original = copy.deepcopy(record)
+        report = check([record], strict=True)
+        self.assertEqual(report.errors, [])
+        warnings = [item for item in report.warnings if "possible input annotation" in item]
+        self.assertEqual(len(warnings), len(expected))
+        for path in expected:
+            self.assertTrue(any(record["id"] in item and path in item for item in warnings), path)
+        self.assertFalse(any("possible input annotation" in item for item in check([record]).warnings))
+        self.assertEqual(record, original)
+
+    def test_strict_input_annotations_allow_business_citations_and_audit_metadata(self):
+        records = fixture()
+        for record in records:
+            record["input"]["business_context"] = (
+                "支付状态：待核对。\n安全提醒：请核对工单。\n来源：https://example.com/news\n"
+                "The customer asked where to find the training label: see the manual."
+            )
+            record["provenance"]["sources"][0]["supports"] = "资料出处：内部测试材料"
+            record["target"]["evidence"][0]["detail"] = "事后结论：测试说明"
+        report = check(records, strict=True)
+        self.assertEqual(report.errors, [])
+        self.assertFalse(any("possible input annotation" in item for item in report.warnings))
 
     def test_legacy_compatibility_and_strict_gate(self):
         self.assertEqual(check([legacy_fixture()]).errors, [])
@@ -912,6 +1018,12 @@ class ValidationTests(unittest.TestCase):
             command = [sys.executable, str(Path(validator.__file__)), str(path), "--strict"]
             good = subprocess.run(command, text=True, capture_output=True)
             self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+            records = fixture()
+            records[0]["input"]["current_email"]["body"] += "\nTraining label: test value"
+            path.write_text(json.dumps(records), encoding="utf-8")
+            flagged = subprocess.run(command, text=True, capture_output=True)
+            self.assertEqual(flagged.returncode, 0, flagged.stdout + flagged.stderr)
+            self.assertIn(f"WARN  [{records[0]['id']}] possible input annotation at /input/current_email/body", flagged.stdout)
             path.write_text(json.dumps([legacy_fixture()]), encoding="utf-8")
             bad = subprocess.run(command, text=True, capture_output=True)
             self.assertEqual(bad.returncode, 1)
@@ -1028,15 +1140,52 @@ class RenderContractTests(unittest.TestCase):
         record["input"]["current_email"]["subject"] = "[ORGSHORT_1]发票核对"
         self.assertFalse(any("English" in w for w in check([record]).warnings))
 
+    def test_adapted_case_can_use_a_supplied_business_manual(self):
+        record = scenario_adapted_fixture()
+        provenance = record["provenance"]
+        source = provenance["sources"][0]
+        source.update(origin="user_supplied", title="Test refund manual, section 2")
+        source.pop("url")
+        grounding = provenance["grounding"]
+        grounding["source_material"]["type"] = "business_document"
+        grounding.pop("retrieval")
+        record["input"]["current_email"]["body"] += "\n\n" + ARCHIVE_HANDOVER
+        self.assertEqual(check([record], strict=True, require_grounding=True).errors, [])
+
     def test_user_supplied_original_needs_no_url_or_search_log(self):
         record = feedback_fixture()
         record["provenance"].pop("detector_feedback")
         self.assertEqual(check([record], require_grounding=True).errors, [])
         record["provenance"]["sources"].append({"id": "src_web", "title": "Web page", "publisher": "Test", "url": "https://example.com/a",
                                                 "accessed_at": "2026-11-11", "supports": "Context", "roles": ["context"]})
-        self.assertTrue(any("retrieval must be an object" in e for e in check([record], require_grounding=True).errors))
+        self.assertEqual(check([record], require_grounding=True).errors, [])
         record["provenance"]["sources"][1].pop("url")
         self.assertTrue(any("sources[1].url must be" in e for e in check([record], require_grounding=True).errors))
+
+    def test_direct_web_source_without_search_log_still_requires_reading_evidence(self):
+        record = grounded_fixture()
+        grounding = record["provenance"]["grounding"]
+        del grounding["retrieval"]
+        self.assertEqual(check([record], strict=True, require_grounding=True).errors, [])
+        for field in ("url", "accessed_at", "supports", "roles"):
+            with self.subTest(field=field):
+                incomplete = copy.deepcopy(record)
+                del incomplete["provenance"]["sources"][0][field]
+                errors = check([incomplete], strict=True, require_grounding=True).errors
+                self.assertTrue(any("sources[0]." + field in error for error in errors), errors)
+        del grounding["fact_map"][0]["locator"]
+        errors = check([record], strict=True, require_grounding=True).errors
+        self.assertTrue(any("fact_map[0].locator" in error for error in errors), errors)
+
+    def test_declared_search_log_rejects_invalid_object_queries_or_date(self):
+        for log, field in ((None, "retrieval must be an object"),
+                           ({"queries": [], "searched_at": "2026-11-11"}, "retrieval.queries"),
+                           ({"queries": ["document title"], "searched_at": "2026-02-30"}, "retrieval.searched_at")):
+            with self.subTest(log=log):
+                record = grounded_fixture()
+                record["provenance"]["grounding"]["retrieval"] = log
+                errors = check([record], strict=True, require_grounding=True).errors
+                self.assertTrue(any(field in error for error in errors), errors)
 
     def test_detector_feedback_keeps_reviewed_label_and_real_source(self):
         self.assertEqual(check([feedback_fixture()], require_grounding=True).errors, [])
