@@ -6,9 +6,27 @@
 
 默认以中国大陆、自然中文和人民币场景为主。根据真实活动、业务流程或已披露风险机制改编的邮件，不代表实际截获的原始邮件；既有记录也不因收录在本项目中就自动符合最新规则。
 
-当前共包含 **22,555 条**样本，分为训练集 19,067 条、测试集 1,687 条和验证集 1,801 条。其中恶意样本 12,652 条，正常样本 9,903 条；中文 22,316 条、英文 121 条、中英双语 118 条。来源类型为 22,180 条 `source-adapted`、1 条 `redacted-source` 与 374 条历史 `synthetic`。这是语料数量与元数据统计，不代表模型检测成绩或对每条来源的重新认证。
+## 语料类别
 
-## 目录
+| 类别 | 覆盖内容 |
+| --- | --- |
+| 钓鱼 | 个人消费和工作场景中的欺骗性邮件 |
+| 身份冒用 | 冒用个人、组织、品牌或平台身份的邮件 |
+| BPC（业务流程篡改） | 涉及修改业务流程、状态或授权的可疑邮件 |
+| BEC（商业邮件诈骗） | 商业邮件往来中的欺诈请求 |
+| 正常对照 | 合法业务往来、消费者通知和其他正常邮件 |
+
+正式语料使用 `malicious`（恶意）和 `benign`（正常）两种标签。证据不足的记录进入独立复核队列。
+
+## 已发布的语料统计
+
+提交 `8460a74` 的语料快照共包含 **22,555 条**样本，分为训练集 19,067 条、测试集 1,687 条和验证集 1,801 条。其中恶意样本 12,652 条，正常样本 9,903 条。中文 22,316 条，英文 121 条，中英双语 118 条。来源类型包括 22,180 条 `source-adapted`（来源改编）、1 条 `redacted-source`（脱敏来源）和 374 条历史 `synthetic`（合成样本）。
+
+## 仓库内容
+
+- **JSON 语料**包含[训练集](data/corpus.json)、[测试集](data/test.json)和[验证集](data/validation.json)。
+- **本地查看器**支持搜索样本、查看证据与来源、做盲测和导出分类输入。
+- **配套文档和脚本**包含[数据格式](realistic-email-threat-corpus/references/schema.md)、[分类与复核说明](realistic-email-threat-corpus/references/classification-quality.md)，以及渲染、校验和回归测试脚本。
 
 ```text
 VIGILYX-Training Data/
@@ -23,11 +41,8 @@ VIGILYX-Training Data/
 ├── corpus_detail.py                    # 邮件、证据与来源展示
 └── realistic-email-threat-corpus/
     ├── SKILL.md                        # 生成与维护入口
-    ├── references/                     # 场景、来源、格式、分类与随机选题规则
-    ├── scripts/
-    │   ├── validate_records.py         # 结构、引用和配对等校验
-    │   └── test_validate_records.py    # 校验器回归测试
-    └── assets/example_pair.json        # 历史结构示例
+    ├── references/                     # 选题、来源、盲审与数据格式
+    └── scripts/                        # 校验、渲染、重复正文检查及回归测试
 ```
 
 下列命令均在项目根目录 `VIGILYX-Training Data` 中运行。
@@ -62,16 +77,9 @@ python3 -m json.tool data/corpus.json > /dev/null
 
 让具备网络搜索和文件操作能力的智能体读取 [SKILL.md](realistic-email-threat-corpus/SKILL.md)，再说明数量、标签范围和输出路径。例如：
 
-> 按 realistic-email-threat-corpus/SKILL.md 生成一批新邮件语料，先交付到 new_records.json。按全部适用场景随机选题，说明实际覆盖、来源、验收结果和待核实项。
+> 按 realistic-email-threat-corpus/SKILL.md 生成一批新邮件检测语料，交付到 new_records.json。先查近期时事和邮件安全事件，说明实际覆盖、可信材料和盲审结果。
 
-Skill 的工作方式：
-
-- 每批新生成都实际调用搜索引擎，打开来源全文并建立情节提纲，再改编成邮件。活动主办方、期次、奖品与资格等事实不能编造；冒名活动的诱因和风险机制也需要实际检索依据。详见 [来源与改编](realistic-email-threat-corpus/references/source-grounding.md)。
-- 新编正文使用 `source-adapted` 并记录改动；`redacted-source` 用于忠实保留并脱敏的原始通信。来源规则、原案事实、发件人声称和改编设定分别记录。
-- 每批从全部适用场景实际随机抽样，参考近期覆盖减少重复。**国补发放、退税、抽奖／中奖**是重点，其他场景仍有抽中机会；用户明确限定范围时在该范围内随机。详见 [选题规则](realistic-email-threat-corpus/references/topic-selection.md)。
-- 品牌、平台或商家面向个人消费者的来信属于覆盖范围，例如消费者收到抽奖邀请或中奖通知；不要求收件人具有员工、采购或财务身份。
-- 随机选择可成立的独立邮件或有先前往来的形态。单封邮件可用 `history: []` 并省略 `business_context`，正文须独立交代联系缘由、具体事项、当前请求与后续安排。不得为随机性删掉判定必需的证据。
-- BPC 除付款变更外，还覆盖收货／售后状态、退换货工单、交付／提货授权、返利佣金、验收尾款、赊销放货、保险／维修理赔、积分／奖品权益八类流程，详见 [BPC 场景](realistic-email-threat-corpus/references/bpc-scenarios.md)。
+具体选题、来源和盲审提示由 [Skill](realistic-email-threat-corpus/SKILL.md) 统一维护。
 
 标签依据当前输入中可见的行为与业务基准。中奖、截止期限、链接、陌生品牌或新地址本身不决定恶意；证据不足的记录进入独立复核队列，不混入正式训练数组。详见 [分类与复核](realistic-email-threat-corpus/references/classification-quality.md)。
 
@@ -99,7 +107,7 @@ python3 -m unittest discover -s . -p 'test_*.py'
 python3 -m unittest discover -s realistic-email-threat-corpus/scripts -p 'test_*.py'
 ```
 
-校验错误使程序以状态码 1 退出；警告仍需审读。结构检查通过不能证明来源真实、正文自然或标签正确，仍须核对全文来源及可见证据。`assets/example_pair.json` 是历史结构参考，不能直接当作符合最新来源规则的新记录模板；不要为了通过新批次开关而静默改写既有语料。
+校验错误使程序以状态码 1 退出。逐条查看警告中的记录和字段，结合可信材料与收件时可见的证据完成盲审。
 
 ## 许可
 
